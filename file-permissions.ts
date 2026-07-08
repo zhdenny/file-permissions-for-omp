@@ -17,10 +17,13 @@ function expandTilde(p: string): string {
   return p;
 }
 
-function isInsideCwd(resolvedPath: string, cwd: string): boolean {
+function isInsideAllowed(resolvedPath: string, allowedRoots: string[]): boolean {
   const normPath = normalizePath(resolvedPath);
-  const normCwd = normalizePath(cwd);
-  return normPath === normCwd || normPath.startsWith(normCwd + "/");
+  for (const root of allowedRoots) {
+    const normRoot = normalizePath(root);
+    if (normPath === normRoot || normPath.startsWith(normRoot + "/")) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -112,24 +115,23 @@ function extractCurlWgetOutput(cmd: string, firstWord: string): string | null {
   }
   return null;
 }
-
-function resolveAndCheck(targetPath: string, cwd: string): { inside: boolean; resolved: string } {
+function resolveAndCheck(targetPath: string, cwd: string, allowedRoots: string[]): { inside: boolean; resolved: string } {
   const expanded = expandTilde(targetPath);
   const resolved = normalizePath(path.resolve(cwd, expanded));
-  return { inside: isInsideCwd(resolved, cwd), resolved };
+  return { inside: isInsideAllowed(resolved, allowedRoots), resolved };
 }
 
 // ---------------------------------------------------------------------------
 // Bash validation
 // ---------------------------------------------------------------------------
 
-function validateBash(command: string, cwd: string): { block: boolean; reason?: string } {
+function validateBash(command: string, cwd: string, allowedRoots: string[]): { block: boolean; reason?: string } {
   // 1. Check redirect targets on ALL commands
   const redirectTargets = extractRedirectTargets(command);
   for (const target of redirectTargets) {
-    const { inside, resolved } = resolveAndCheck(target, cwd);
+    const { inside, resolved } = resolveAndCheck(target, cwd, allowedRoots);
     if (!inside) {
-      return { block: true, reason: `bash denied: redirect target "${resolved}" is outside the working directory (${cwd})` };
+      return { block: true, reason: `bash denied: redirect target "${resolved}" is outside the allowed directories` };
     }
   }
 
@@ -143,9 +145,9 @@ function validateBash(command: string, cwd: string): { block: boolean; reason?: 
     if (firstWord === "dd") {
       const ddTarget = extractDdOutput(command);
       if (ddTarget) {
-        const { inside, resolved } = resolveAndCheck(ddTarget, cwd);
+        const { inside, resolved } = resolveAndCheck(ddTarget, cwd, allowedRoots);
         if (!inside) {
-          return { block: true, reason: `bash denied: dd output target "${resolved}" is outside the working directory (${cwd})` };
+          return { block: true, reason: `bash denied: dd output target "${resolved}" is outside the allowed directories` };
         }
       }
     }
@@ -153,9 +155,9 @@ function validateBash(command: string, cwd: string): { block: boolean; reason?: 
     // tee: all non-flag path args are write targets
     if (firstWord === "tee") {
       for (const token of pathTokens) {
-        const { inside, resolved } = resolveAndCheck(token, cwd);
+        const { inside, resolved } = resolveAndCheck(token, cwd, allowedRoots);
         if (!inside) {
-          return { block: true, reason: `bash denied: tee target "${resolved}" is outside the working directory (${cwd})` };
+          return { block: true, reason: `bash denied: tee target "${resolved}" is outside the allowed directories` };
         }
       }
       return { block: false };
@@ -163,11 +165,11 @@ function validateBash(command: string, cwd: string): { block: boolean; reason?: 
 
     // chmod/chown: skip first arg (mode/owner), check remaining as file targets
     if (firstWord === "chmod" || firstWord === "chown") {
-      const fileArgs = pathTokens.slice(1); // skip mode/owner
+      const fileArgs = pathTokens.slice(1);
       for (const token of fileArgs) {
-        const { inside, resolved } = resolveAndCheck(token, cwd);
+        const { inside, resolved } = resolveAndCheck(token, cwd, allowedRoots);
         if (!inside) {
-          return { block: true, reason: `bash denied: ${firstWord} target "${resolved}" is outside the working directory (${cwd})` };
+          return { block: true, reason: `bash denied: ${firstWord} target "${resolved}" is outside the allowed directories` };
         }
       }
       return { block: false };
@@ -176,18 +178,18 @@ function validateBash(command: string, cwd: string): { block: boolean; reason?: 
     // cp/mv/ln/install: last path token is destination, rest are sources
     if (COPY_MOVE_COMMANDS[firstWord] && pathTokens.length >= 2) {
       const destToken = pathTokens[pathTokens.length - 1];
-      const { inside, resolved } = resolveAndCheck(destToken, cwd);
+      const { inside, resolved } = resolveAndCheck(destToken, cwd, allowedRoots);
       if (!inside) {
-        return { block: true, reason: `bash denied: ${firstWord} destination "${resolved}" is outside the working directory (${cwd})` };
+        return { block: true, reason: `bash denied: ${firstWord} destination "${resolved}" is outside the allowed directories` };
       }
       return { block: false };
     }
 
     // All other destructive commands: check every path token
     for (const token of pathTokens) {
-      const { inside, resolved } = resolveAndCheck(token, cwd);
+      const { inside, resolved } = resolveAndCheck(token, cwd, allowedRoots);
       if (!inside) {
-        return { block: true, reason: `bash denied: ${firstWord} target "${resolved}" is outside the working directory (${cwd})` };
+        return { block: true, reason: `bash denied: ${firstWord} target "${resolved}" is outside the allowed directories` };
       }
     }
   }
@@ -196,9 +198,9 @@ function validateBash(command: string, cwd: string): { block: boolean; reason?: 
   if (OUTPUT_FLAG_COMMANDS[firstWord]) {
     const outPath = extractCurlWgetOutput(command, firstWord);
     if (outPath) {
-      const { inside, resolved } = resolveAndCheck(outPath, cwd);
+      const { inside, resolved } = resolveAndCheck(outPath, cwd, allowedRoots);
       if (!inside) {
-        return { block: true, reason: `bash denied: ${firstWord} output target "${resolved}" is outside the working directory (${cwd})` };
+        return { block: true, reason: `bash denied: ${firstWord} output target "${resolved}" is outside the allowed directories` };
       }
     }
   }
@@ -206,14 +208,15 @@ function validateBash(command: string, cwd: string): { block: boolean; reason?: 
   return { block: false };
 }
 
+
 // ---------------------------------------------------------------------------
 // Extension entry point
 // ---------------------------------------------------------------------------
 
 export default function filePermissions(pi: ExtensionAPI) {
-  // Session start: log active CWD restriction
+  // Session start: log active restriction
   pi.on("session_start", async (_event, ctx) => {
-    const msg = `[file-permissions] write/edit restricted to CWD`;
+    const msg = `[file-permissions] write/edit restricted to CWD + ~/.omp`;
     pi.logger.info(msg);
     if (ctx.hasUI) {
       ctx.ui.setStatus("file-permissions", msg);
@@ -226,17 +229,19 @@ export default function filePermissions(pi: ExtensionAPI) {
       systemPrompt: event.systemPrompt + [
         "",
         "## File Permission Policy",
-        `Write and edit operations are restricted to the working directory: ${ctx.cwd}`,
-        "Bash commands that modify files outside this directory will be blocked.",
-        "Use `read` to inspect files anywhere; use `write`/`edit` only within the working directory.",
+        `Write and edit operations are restricted to the working directory (${ctx.cwd}) and ~/.omp.`,
+        "Bash commands that modify files outside these directories will be blocked.",
+        "Use `read` to inspect files anywhere; use `write`/`edit` only within the allowed directories.",
         "If blocked, do not attempt workarounds — report the limitation.",
       ].join("\n"),
     };
   });
 
-  // Tool call interception: enforce CWD restrictions
+  // Tool call interception: enforce restrictions
   pi.on("tool_call", async (event, ctx) => {
     const cwd = normalizePath(ctx.cwd);
+    const ompDir = normalizePath(path.join(os.homedir(), ".omp"));
+    const allowedRoots = [cwd, ompDir];
 
     // --- write tool ---
     if (event.toolName === "write") {
@@ -245,8 +250,8 @@ export default function filePermissions(pi: ExtensionAPI) {
         return { block: true, reason: "write requires a path" };
       }
       const resolved = normalizePath(path.resolve(cwd, expandTilde(targetPath)));
-      if (!isInsideCwd(resolved, cwd)) {
-        return { block: true, reason: `write denied: path "${resolved}" is outside the working directory (${cwd})` };
+      if (!isInsideAllowed(resolved, allowedRoots)) {
+        return { block: true, reason: `write denied: path "${resolved}" is outside the allowed directories (CWD and ~/.omp)` };
       }
       return undefined;
     }
@@ -256,12 +261,12 @@ export default function filePermissions(pi: ExtensionAPI) {
       const input = typeof event.input.input === "string" ? event.input.input : "";
       const pathMatch = input.match(/^\[(.+?)#[0-9A-Fa-f]{4}\]/m);
       if (!pathMatch) {
-        return undefined; // can't determine path, allow defensively
+        return undefined;
       }
       const targetPath = pathMatch[1];
       const resolved = normalizePath(path.resolve(cwd, expandTilde(targetPath)));
-      if (!isInsideCwd(resolved, cwd)) {
-        return { block: true, reason: `edit denied: path "${resolved}" is outside the working directory (${cwd})` };
+      if (!isInsideAllowed(resolved, allowedRoots)) {
+        return { block: true, reason: `edit denied: path "${resolved}" is outside the allowed directories (CWD and ~/.omp)` };
       }
       return undefined;
     }
@@ -270,7 +275,7 @@ export default function filePermissions(pi: ExtensionAPI) {
     if (event.toolName === "bash") {
       const command = typeof event.input.command === "string" ? event.input.command : "";
       if (!command) return undefined;
-      const result = validateBash(command, cwd);
+      const result = validateBash(command, cwd, allowedRoots);
       if (result.block) {
         return { block: true, reason: result.reason };
       }
