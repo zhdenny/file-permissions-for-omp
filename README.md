@@ -1,6 +1,6 @@
 # file-permissions-for-omp
 
-An [omp](https://github.com/badlogic/pi-mono) (Oh My Pi) extension that restricts `write`, `edit`, and filesystem-modifying `bash` commands to the session's working directory.
+An [omp](https://github.com/can1357/oh-my-pi) (Oh My Pi) extension that restricts `write`, `edit`, and filesystem-modifying `bash` commands to the session's working directory.
 
 ## What it does
 
