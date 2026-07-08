@@ -1,0 +1,9 @@
+{
+  "name": "file-permissions-for-omp",
+  "version": "1.0.0",
+  "description": "Restrict write, edit, and destructive bash commands to the omp session working directory",
+  "type": "module",
+  "omp": {
+    "extensions": ["./file-permissions.ts"]
+  }
+}

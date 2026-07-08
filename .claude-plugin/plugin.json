@@ -1,0 +1,5 @@
+{
+  "name": "file-permissions-for-omp",
+  "version": "1.0.0",
+  "description": "Restrict write, edit, and destructive bash commands to the omp session working directory. Built-in bash interceptor stays active for read-command routing."
+}
