@@ -44,6 +44,11 @@ const COPY_MOVE_COMMANDS: Record<string, true> = { cp: true, mv: true, ln: true,
 
 const OUTPUT_FLAG_COMMANDS: Record<string, true> = { curl: true, wget: true };
 
+// Device sinks: writing to these doesn't touch the filesystem
+const SAFE_REDIRECT_TARGETS: Record<string, true> = {
+  "/dev/null": true, "/dev/stdout": true, "/dev/stderr": true,
+};
+
 const REDIRECT_RE = /(?:^|[\s;|&])(?:\d+&?)?>(?:>?)\s*(\S+)/g;
 
 // ---------------------------------------------------------------------------
@@ -127,10 +132,9 @@ function resolveAndCheck(targetPath: string, cwd: string, allowedRoots: string[]
 
 function validateBash(command: string, cwd: string, allowedRoots: string[]): { block: boolean; reason?: string } {
   // 1. Check redirect targets on ALL commands
-  const redirectTargets = extractRedirectTargets(command);
   for (const target of redirectTargets) {
     const { inside, resolved } = resolveAndCheck(target, cwd, allowedRoots);
-    if (!inside) {
+    if (!inside && !SAFE_REDIRECT_TARGETS[resolved]) {
       return { block: true, reason: `bash denied: redirect target "${resolved}" is outside the allowed directories` };
     }
   }
