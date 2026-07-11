@@ -26,6 +26,16 @@ function isInsideAllowed(resolvedPath: string, allowedRoots: string[]): boolean 
   return false;
 }
 
+// Unraid: /mnt/cache/<share> and /mnt/user/<share> point to the same files.
+// If CWD is under one, allow the mirror under the other.
+function buildMirrorRoot(cwd: string): string | null {
+  if (cwd === "/mnt/cache") return "/mnt/user";
+  if (cwd === "/mnt/user") return "/mnt/cache";
+  if (cwd.startsWith("/mnt/cache/")) return "/mnt/user/" + cwd.slice("/mnt/cache/".length);
+  if (cwd.startsWith("/mnt/user/")) return "/mnt/cache/" + cwd.slice("/mnt/user/".length);
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Bash analysis constants
 // ---------------------------------------------------------------------------
@@ -247,7 +257,10 @@ function validateBash(command: string, cwd: string, allowedRoots: string[]): { b
 export default function filePermissions(pi: ExtensionAPI) {
   // Session start: log active restriction
   pi.on("session_start", async (_event, ctx) => {
-    const msg = `[file-permissions] write/edit restricted to CWD + ~/.omp`;
+    const mirror = buildMirrorRoot(normalizePath(ctx.cwd));
+    const msg = mirror
+      ? `[file-permissions] restricted to CWD + ${mirror} + ~/.omp`
+      : `[file-permissions] restricted to CWD + ~/.omp`;
     pi.logger.info(msg);
     if (ctx.hasUI) {
       ctx.ui.setStatus("file-permissions", msg);
@@ -256,11 +269,15 @@ export default function filePermissions(pi: ExtensionAPI) {
 
   // System prompt injection: tell the LLM about the restriction
   pi.on("before_agent_start", async (event, ctx) => {
+    const mirror = buildMirrorRoot(normalizePath(ctx.cwd));
+    const dirsMsg = mirror
+      ? `the working directory (${ctx.cwd}), its mirror (${mirror}), and ~/.omp`
+      : `the working directory (${ctx.cwd}) and ~/.omp`;
     return {
       systemPrompt: event.systemPrompt + [
         "",
         "## File Permission Policy",
-        `Write and edit operations are restricted to the working directory (${ctx.cwd}) and ~/.omp.`,
+        `Write and edit operations are restricted to ${dirsMsg}.`,
         "Bash commands that modify files outside these directories will be blocked.",
         "Use `read` to inspect files anywhere; use `write`/`edit` only within the allowed directories.",
         "If blocked, do not attempt workarounds — report the limitation.",
@@ -273,6 +290,8 @@ export default function filePermissions(pi: ExtensionAPI) {
     const cwd = normalizePath(ctx.cwd);
     const ompDir = normalizePath(path.join(os.homedir(), ".omp"));
     const allowedRoots = [cwd, ompDir];
+    const mirror = buildMirrorRoot(cwd);
+    if (mirror) allowedRoots.push(mirror);
 
     // --- write tool ---
     if (event.toolName === "write") {
@@ -282,7 +301,7 @@ export default function filePermissions(pi: ExtensionAPI) {
       }
       const resolved = normalizePath(path.resolve(cwd, expandTilde(targetPath)));
       if (!isInsideAllowed(resolved, allowedRoots)) {
-        return { block: true, reason: `write denied: path "${resolved}" is outside the allowed directories (CWD and ~/.omp)` };
+        return { block: true, reason: `write denied: path "${resolved}" is outside the allowed directories` };
       }
       return undefined;
     }
@@ -297,7 +316,7 @@ export default function filePermissions(pi: ExtensionAPI) {
       const targetPath = pathMatch[1];
       const resolved = normalizePath(path.resolve(cwd, expandTilde(targetPath)));
       if (!isInsideAllowed(resolved, allowedRoots)) {
-        return { block: true, reason: `edit denied: path "${resolved}" is outside the allowed directories (CWD and ~/.omp)` };
+        return { block: true, reason: `edit denied: path "${resolved}" is outside the allowed directories` };
       }
       return undefined;
     }
