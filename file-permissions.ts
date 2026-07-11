@@ -37,7 +37,7 @@ const DESTRUCTIVE_COMMANDS: Record<string, true> = {
   touch: true,
   dd: true,
   tee: true,
-  chmod: true, chown: true,
+  chmod: true, chown: true, sed: true,
 };
 
 const COPY_MOVE_COMMANDS: Record<string, true> = { cp: true, mv: true, ln: true, install: true };
@@ -71,15 +71,35 @@ function getFirstWord(cmd: string): string {
   return spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
 }
 
+function splitSubCommands(cmd: string): string[] {
+  return cmd.split(/\s*(?:;|&&|\|\||\||&)\s*/).filter((s) => s.length > 0);
+}
+
 function extractPathTokens(cmd: string): string[] {
   const tokens: string[] = [];
-  // Split on whitespace, filter for path-like tokens, skip flags
-  const parts = cmd.split(/\s+/);
-  for (const part of parts) {
-    if (part.startsWith("-")) continue; // skip flags
-    if (looksLikePath(part)) {
-      tokens.push(part);
+  let i = 0;
+  while (i < cmd.length) {
+    // skip whitespace
+    while (i < cmd.length && /\s/.test(cmd[i])) i++;
+    if (i >= cmd.length) break;
+    let token = "";
+    let quoted = false;
+    let quoteChar = "";
+    while (i < cmd.length) {
+      const c = cmd[i];
+      if (quoted) {
+        if (c === quoteChar) { quoted = false; i++; continue; }
+        token += c;
+        i++;
+      } else {
+        if (c === '"' || c === "'") { quoted = true; quoteChar = c; i++; continue; }
+        if (/\s/.test(c)) break;
+        token += c;
+        i++;
+      }
     }
+    if (!token || token.startsWith("-")) continue;
+    if (looksLikePath(token)) tokens.push(token);
   }
   return tokens;
 }
@@ -130,24 +150,16 @@ function resolveAndCheck(targetPath: string, cwd: string, allowedRoots: string[]
 // Bash validation
 // ---------------------------------------------------------------------------
 
-function validateBash(command: string, cwd: string, allowedRoots: string[]): { block: boolean; reason?: string } {
-  // 1. Check redirect targets on ALL commands
-  for (const target of redirectTargets) {
-    const { inside, resolved } = resolveAndCheck(target, cwd, allowedRoots);
-    if (!inside && !SAFE_REDIRECT_TARGETS[resolved]) {
-      return { block: true, reason: `bash denied: redirect target "${resolved}" is outside the allowed directories` };
-    }
-  }
+function checkSubCommand(subCmd: string, cwd: string, allowedRoots: string[]): { block: boolean; reason?: string } {
+  const firstWord = getFirstWord(subCmd);
+  if (!firstWord) return { block: false };
 
-  const firstWord = getFirstWord(command);
-
-  // 2. Check destructive commands
+  // Destructive commands
   if (DESTRUCTIVE_COMMANDS[firstWord]) {
-    const pathTokens = extractPathTokens(command);
+    const pathTokens = extractPathTokens(subCmd);
 
-    // dd: also check of= target
     if (firstWord === "dd") {
-      const ddTarget = extractDdOutput(command);
+      const ddTarget = extractDdOutput(subCmd);
       if (ddTarget) {
         const { inside, resolved } = resolveAndCheck(ddTarget, cwd, allowedRoots);
         if (!inside) {
@@ -156,7 +168,6 @@ function validateBash(command: string, cwd: string, allowedRoots: string[]): { b
       }
     }
 
-    // tee: all non-flag path args are write targets
     if (firstWord === "tee") {
       for (const token of pathTokens) {
         const { inside, resolved } = resolveAndCheck(token, cwd, allowedRoots);
@@ -167,7 +178,6 @@ function validateBash(command: string, cwd: string, allowedRoots: string[]): { b
       return { block: false };
     }
 
-    // chmod/chown: skip first arg (mode/owner), check remaining as file targets
     if (firstWord === "chmod" || firstWord === "chown") {
       const fileArgs = pathTokens.slice(1);
       for (const token of fileArgs) {
@@ -179,7 +189,6 @@ function validateBash(command: string, cwd: string, allowedRoots: string[]): { b
       return { block: false };
     }
 
-    // cp/mv/ln/install: last path token is destination, rest are sources
     if (COPY_MOVE_COMMANDS[firstWord] && pathTokens.length >= 2) {
       const destToken = pathTokens[pathTokens.length - 1];
       const { inside, resolved } = resolveAndCheck(destToken, cwd, allowedRoots);
@@ -189,7 +198,6 @@ function validateBash(command: string, cwd: string, allowedRoots: string[]): { b
       return { block: false };
     }
 
-    // All other destructive commands: check every path token
     for (const token of pathTokens) {
       const { inside, resolved } = resolveAndCheck(token, cwd, allowedRoots);
       if (!inside) {
@@ -198,15 +206,34 @@ function validateBash(command: string, cwd: string, allowedRoots: string[]): { b
     }
   }
 
-  // 3. Check curl/wget output flags
+  // curl/wget output flags
   if (OUTPUT_FLAG_COMMANDS[firstWord]) {
-    const outPath = extractCurlWgetOutput(command, firstWord);
+    const outPath = extractCurlWgetOutput(subCmd, firstWord);
     if (outPath) {
       const { inside, resolved } = resolveAndCheck(outPath, cwd, allowedRoots);
       if (!inside) {
         return { block: true, reason: `bash denied: ${firstWord} output target "${resolved}" is outside the allowed directories` };
       }
     }
+  }
+
+  return { block: false };
+}
+
+function validateBash(command: string, cwd: string, allowedRoots: string[]): { block: boolean; reason?: string } {
+  // 1. Check redirect targets on the full command
+  const redirectTargets = extractRedirectTargets(command);
+  for (const target of redirectTargets) {
+    const { inside, resolved } = resolveAndCheck(target, cwd, allowedRoots);
+    if (!inside && !SAFE_REDIRECT_TARGETS[resolved]) {
+      return { block: true, reason: `bash denied: redirect target "${resolved}" is outside the allowed directories` };
+    }
+  }
+
+  // 2. Split on command separators and check each sub-command
+  for (const subCmd of splitSubCommands(command)) {
+    const result = checkSubCommand(subCmd, cwd, allowedRoots);
+    if (result.block) return result;
   }
 
   return { block: false };
